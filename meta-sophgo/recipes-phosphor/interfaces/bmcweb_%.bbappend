@@ -18,8 +18,8 @@ SRC_URI:append = " \
     file://0010-sophgo-fixed-ethernet-management-bug.patch \
     file://0011-sophgo-add-SOL-log-export-function.patch \
     file://0012-sophgo-add-1684-board-temp-display-function.patch \
+    file://0013-sophgo-use-pcie-inventory.patch \
     "
-
 
 EXTRA_OEMESON:append = " \
     -Drest=enabled \

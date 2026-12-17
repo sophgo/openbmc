@@ -1,0 +1,264 @@
+Subject: [PATCH] Show standard Redfish PCIe devices under Hardware Status
+
+Fetch the collection and member details on each visit. Keep page state
+local so an empty inventory can be refreshed by returning to the page.
+
+Upstream-Status: Inappropriate [Sophgo PCIe address convention]
+
+---
+--- a/src/components/AppNavigation/AppNavigationMixin.js
++++ b/src/components/AppNavigation/AppNavigationMixin.js
+@@ -59,6 +59,11 @@
+               label: this.$t('appNavigation.sensors'),
+               route: '/hardware-status/sensors',
+             },
++            {
++              id: 'pcie-devices',
++              label: this.$t('appNavigation.pcieDevices'),
++              route: '/hardware-status/pcie-devices',
++            },
+           ],
+         },
+         {
+--- a/src/locales/en-US.json
++++ b/src/locales/en-US.json
+@@ -123,6 +123,7 @@
+         "rebootBmc": "@:appPageTitle.rebootBmc",
+         "policies": "@:appPageTitle.policies",
+         "sensors": "@:appPageTitle.sensors",
++        "pcieDevices": "@:appPageTitle.pcieDevices",
+         "serialOverLan": "SOL console",
+         "serverPowerOperations": "@:appPageTitle.serverPowerOperations",
+         "certificates": "@:appPageTitle.certificates",
+@@ -154,6 +155,7 @@
+         "rebootBmc": "Reboot BMC",
+         "policies": "Policies",
+         "sensors": "Sensors",
++        "pcieDevices": "PCIe devices",
+         "serialOverLan": "Serial over LAN (SOL) console",
+         "serverPowerOperations": "Server power operations",
+         "certificates": "Certificates",
+@@ -481,6 +483,16 @@
+             "errorEnableIdentifyLed": "Error enabling Identify LED."
+         }
+     },
++    "pagePcieDevices": {
++        "error": "Unable to load PCIe devices.",
++        "table": {
++            "address": "PCI Address",
++            "manufacturer": "Manufacturer",
++            "name": "Device",
++            "generation": "PCIe Type",
++            "width": "Lanes"
++        }
++    },
+     "pageKeyClear": {
+         "description": "Securely clear sensitive data on the system",
+         "alert": {
+--- a/src/locales/ru-RU.json
++++ b/src/locales/ru-RU.json
+@@ -123,6 +123,7 @@
+         "rebootBmc": "@:appPageTitle.rebootBmc",
+         "policies": "@:appPageTitle.policies",
+         "sensors": "@:appPageTitle.sensors",
++        "pcieDevices": "@:appPageTitle.pcieDevices",
+         "serialOverLan": "Консоль SOL",
+         "serverPowerOperations": "@:appPageTitle.serverPowerOperations",
+         "certificates": "@:appPageTitle.certificates",
+@@ -154,6 +155,7 @@
+         "rebootBmc": "Перезапуск BMC",
+         "policies": "Политики безопасности",
+         "sensors": "Датчики",
++        "pcieDevices": "Устройства PCIe",
+         "serialOverLan": "Консоль Serial over LAN (SOL)",
+         "serverPowerOperations": "Управление питанием сервера",
+         "certificates": "Сертификаты",
+@@ -447,6 +449,16 @@
+             "errorEnableIdentifyLed": "Ошибка включения идентификационного LED."
+         }
+     },
++    "pagePcieDevices": {
++        "error": "Не удалось загрузить список устройств PCIe.",
++        "table": {
++            "address": "Адрес PCI",
++            "manufacturer": "Производитель",
++            "name": "Название устройства",
++            "generation": "Поколение PCIe",
++            "width": "Ширина канала"
++        }
++    },
+     "pageKeyClear": {
+         "description": "Безопасное удаление конфиденциальных данных содержащихся в системе",
+         "alert": {
+--- a/src/router/routes.js
++++ b/src/router/routes.js
+@@ -16,6 +16,7 @@
+ import Network from '@/views/Settings/Network';
+ import Overview from '@/views/Overview';
+ import PageNotFound from '@/views/PageNotFound';
++import PcieDevices from '@/views/HardwareStatus/PcieDevices';
+ import PostCodeLogs from '@/views/Logs/PostCodeLogs';
+ import PowerRestorePolicy from '@/views/Settings/PowerRestorePolicy';
+ import ProfileSettings from '@/views/ProfileSettings';
+@@ -137,6 +138,14 @@
+         },
+       },
+       {
++        path: '/hardware-status/pcie-devices',
++        name: 'pcie-devices',
++        component: PcieDevices,
++        meta: {
++          title: i18n.t('appPageTitle.pcieDevices'),
++        },
++      },
++      {
+         path: '/security-and-access/sessions',
+         name: 'sessions',
+         component: Sessions,
+--- a/src/store/index.js
++++ b/src/store/index.js
+@@ -22,6 +22,7 @@
+ import FanStore from './modules/HardwareStatus/FanStore';
+ import ChassisStore from './modules/HardwareStatus/ChassisStore';
+ import BmcStore from './modules/HardwareStatus/BmcStore';
++import PcieStore from './modules/HardwareStatus/PcieStore';
+ import ProcessorStore from './modules/HardwareStatus/ProcessorStore';
+ import AssemblyStore from './modules/HardwareStatus/AssemblyStore';
+ import PostCodeLogsStore from './modules/Logs/PostCodeLogsStore';
+@@ -63,6 +64,7 @@
+     fan: FanStore,
+     chassis: ChassisStore,
+     bmc: BmcStore,
++    pcie: PcieStore,
+     processors: ProcessorStore,
+     assemblies: AssemblyStore,
+     postCodeLogs: PostCodeLogsStore,
+--- /dev/null
++++ b/src/store/modules/HardwareStatus/PcieStore.js
+@@ -0,0 +1,18 @@
++import api from '@/store/api';
++
++const PcieStore = {
++  namespaced: true,
++  actions: {
++    async getPcieDevices() {
++      const { data } = await api.get('/redfish/v1/Systems/system/PCIeDevices');
++      return Promise.all(
++        data.Members.map(async (member) => {
++          const { data: device } = await api.get(member['@odata.id']);
++          return device;
++        }),
++      );
++    },
++  },
++};
++
++export default PcieStore;
+--- /dev/null
++++ b/src/views/HardwareStatus/PcieDevices/index.js
+@@ -0,0 +1,2 @@
++import PcieDevices from './PcieDevices.vue';
++export default PcieDevices;
+--- /dev/null
++++ b/src/views/HardwareStatus/PcieDevices/PcieDevices.vue
+@@ -0,0 +1,70 @@
++<template>
++  <b-container fluid="xl">
++    <page-title />
++    <b-alert v-if="error" show variant="danger">
++      {{ $t('pagePcieDevices.error') }}
++    </b-alert>
++    <b-table
++      v-else
++      responsive="md"
++      hover
++      :items="items"
++      :fields="fields"
++      :busy="isFetching"
++      :show-empty="!isFetching"
++      :empty-text="$t('global.table.emptyMessage')"
++    >
++      <template #table-busy>
++        <b-spinner small />
++      </template>
++      <template #cell(address)="{ value }">
++        <span class="text-monospace">{{ value }}</span>
++      </template>
++    </b-table>
++  </b-container>
++</template>
++
++<script>
++import { BSpinner } from 'bootstrap-vue';
++import PageTitle from '@/components/Global/PageTitle';
++
++function deviceRow({ Id, Manufacturer, Name, PCIeInterface }) {
++  const address = /^pcie_([\da-f]{4})_([\da-f]{2})_([\da-f]{2})$/i.exec(Id);
++  const { PCIeType, LanesInUse } = PCIeInterface || {};
++  return {
++    address: address ? address.slice(1).join(':') : '--',
++    manufacturer: Manufacturer || '--',
++    name: Name || '--',
++    generation: PCIeType || '--',
++    width: LanesInUse > 0 ? `x${LanesInUse}` : '--',
++  };
++}
++
++export default {
++  components: { BSpinner, PageTitle },
++  data() {
++    return {
++      items: [],
++      isFetching: true,
++      error: false,
++    };
++  },
++  computed: {
++    fields() {
++      return ['address', 'manufacturer', 'name', 'generation', 'width'].map(
++        (key) => ({ key, label: this.$t(`pagePcieDevices.table.${key}`) }),
++      );
++    },
++  },
++  async created() {
++    try {
++      const devices = await this.$store.dispatch('pcie/getPcieDevices');
++      this.items = devices.map(deviceRow);
++    } catch {
++      this.error = true;
++    } finally {
++      this.isFetching = false;
++    }
++  },
++};
++</script>
+--- a/tests/unit/__snapshots__/AppNavigation.spec.js.snap
++++ b/tests/unit/__snapshots__/AppNavigation.spec.js.snap
+@@ -230,4 +230,13 @@
+                 </a>
++                <a
++                  class="nav-link"
++                  data-test-id="nav-item-pcie-devices"
++                  href="#/hardware-status/pcie-devices"
++                >
++                  
++                  appNavigation.pcieDevices
++                
++                </a>
+               </li>
+             </ul>
+           </transition-stub>
+@@ -900,4 +909,13 @@
+                 </a>
++                <a
++                  class="nav-link"
++                  data-test-id="nav-item-pcie-devices"
++                  href="#/hardware-status/pcie-devices"
++                >
++                  
++                  appNavigation.pcieDevices
++                
++                </a>
+               </li>
+             </ul>
+           </transition-stub>

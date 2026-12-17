@@ -1,0 +1,108 @@
+From: sunwenxiang <sunwenxiang133@gmail.com>
+Subject: [PATCH] ipmid: forward complete PCIe reports to PCIe inventory
+
+Reassemble OEM 0x30/0x54 chunks in memory. Acknowledge the final chunk
+only after the inventory service accepts the complete table over D-Bus.
+
+Upstream-Status: Inappropriate [Sophgo-specific OEM command]
+---
+diff --git a/host-ipmid-whitelist.conf b/host-ipmid-whitelist.conf
+--- a/host-ipmid-whitelist.conf
++++ b/host-ipmid-whitelist.conf
+@@ -48,3 +48,4 @@
+ 0x2C:0x06    //<Group Extension>:<Get Asset Tag>
+ 0x2C:0x07    //<Group Extension>:<Get Sensor Info>
+ 0x2C:0x10    //<Group Extension>:<Get Temperature Readings>
++0x30:0x54    //<OEM>:<Write PCIe Topology Info>
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -213,6 +213,7 @@ libipmi20_src = [
+   'sensorhandler.cpp',
+   'storagehandler.cpp',
+   'chassishandler.cpp',
++  'pcietopo.cpp',
+   'dcmihandler.cpp',
+   'ipmisensor.cpp',
+   'storageaddsel.cpp',
+diff --git a/pcietopo.cpp b/pcietopo.cpp
+new file mode 100644
+--- /dev/null
++++ b/pcietopo.cpp
+@@ -0,0 +1,76 @@
++// OEM Write PCIe Topology Info (0x30/0x54).
++#include <boost/system/error_code.hpp>
++#include <cstdint>
++#include <ipmid/api.hpp>
++#include <phosphor-logging/log.hpp>
++#include <utility>
++#include <vector>
++
++void register_netfn_pcie_topo_functions() __attribute__((constructor));
++
++namespace
++{
++constexpr char service[] = "xyz.openbmc_project.PCIeInventory";
++constexpr char managerPath[] = "/xyz/openbmc_project/pcie";
++constexpr char managerInterface[] = "xyz.openbmc_project.PCIeInventory.Manager";
++constexpr uint8_t maxChunk = 200;
++
++struct Transfer
++{
++    uint16_t total = 0;
++    std::vector<uint8_t> bytes;
++};
++
++// ipmid unpacks the little-endian header and passes the remaining bytes as
++// the chunk. A short header is rejected with 0xC7 before the handler runs.
++ipmi::RspType<> ipmiPcieTopoWrite(ipmi::Context::ptr ctx, uint16_t total,
++                                  uint16_t offset, uint8_t length,
++                                  const std::vector<uint8_t>& chunk)
++{
++    if (total == 0 || length == 0 || length > maxChunk ||
++        chunk.size() != length || static_cast<uint32_t>(offset) + length > total)
++    {
++        return ipmi::responseReqDataLenInvalid();
++    }
++
++    static Transfer partial;
++    if (offset == 0)
++    {
++        partial.bytes.clear();
++        partial.bytes.reserve(total);
++        partial.total = total;
++    }
++    else if (total != partial.total || offset != partial.bytes.size())
++    {
++        partial = {};
++        return ipmi::responseInvalidFieldRequest();
++    }
++
++    partial.bytes.insert(partial.bytes.end(), chunk.begin(), chunk.end());
++    if (partial.bytes.size() < total)
++    {
++        return ipmi::responseSuccess();
++    }
++
++    // Detach before yielding: another report can start while Update is pending.
++    auto complete = std::exchange(partial, {});
++    boost::system::error_code ec;
++    ctx->bus->yield_method_call<void>(ctx->yield, ec, service, managerPath,
++                                      managerInterface, "Update",
++                                      complete.bytes);
++    if (ec)
++    {
++        using namespace phosphor::logging;
++        log<level::ERR>("PCIe inventory update failed",
++                        entry("ERROR=%s", ec.message().c_str()));
++        return ipmi::responseUnspecifiedError();
++    }
++    return ipmi::responseSuccess();
++}
++} // namespace
++
++void register_netfn_pcie_topo_functions()
++{
++    ipmi::registerHandler(ipmi::prioOpenBmcBase, 0x30, 0x54,
++                          ipmi::Privilege::Admin, ipmiPcieTopoWrite);
++}
