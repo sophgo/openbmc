@@ -5,6 +5,7 @@ IMAGE_INSTALL:append = " \
         entity-manager \
         dbus-sensors \
         sophgo-fan-control \
+        sophgo-pcie-inventory \
         sophgo-gpio-control \
         sophgo-led-control \
         sophgo-cpld-monitor \

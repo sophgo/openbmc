@@ -17,6 +17,7 @@ SRC_URI:append = " file://0010-Cancel-asynchronous-reporting-of-fan-sata-and-hdd
 SRC_URI:append = " file://0011-update-network-UI.patch "
 SRC_URI:append = " file://0012-Add-SOL-log-export-function.patch "
 SRC_URI:append = " file://0013-Add-1684-board-temperature-display-function.patch "
+SRC_URI:append = " file://0014-Add-PCIe-device-inventory.patch "
 
 
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=Sophgo PCIe inventory
+Before=phosphor-ipmi-host.service
+
+[Service]
+Type=dbus
+BusName=xyz.openbmc_project.PCIeInventory
+StateDirectory=pcie-inventory
+ExecStart=/usr/bin/sophgo-pcie-inventory
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target phosphor-ipmi-host.service

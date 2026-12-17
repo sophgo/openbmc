@@ -1,0 +1,453 @@
+Subject: [PATCH] Redfish: resolve PCIe devices and functions from inventory
+
+Use ObjectMapper to discover PCIeDevice objects at any inventory depth
+and read device and function properties from their owners. Use the
+inventory item name when available and omit link generations not
+supported by the Redfish schema.
+
+Upstream-Status: Pending
+---
+diff --git a/redfish-core/lib/pcie.hpp b/redfish-core/lib/pcie.hpp
+index 77afd0ac..06f58eb9 100644
+--- a/redfish-core/lib/pcie.hpp
++++ b/redfish-core/lib/pcie.hpp
+@@ -27,41 +27,47 @@
+ #include <sdbusplus/asio/property.hpp>
+ #include <sdbusplus/unpack_properties.hpp>
+ 
++#include <algorithm>
++#include <array>
++#include <functional>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <variant>
++
+ namespace redfish
+ {
+ 
+-static constexpr char const* pcieService = "xyz.openbmc_project.PCIe";
+-static constexpr char const* pciePath = "/xyz/openbmc_project/PCIe";
+-static constexpr char const* pcieDeviceInterface =
+-    "xyz.openbmc_project.PCIe.Device";
++static constexpr char pcieInventoryRoot[] = "/xyz/openbmc_project/inventory";
++static constexpr char pcieDeviceInterface[] =
++    "xyz.openbmc_project.Inventory.Item.PCIeDevice";
++static constexpr std::array<std::string_view, 1> pcieDeviceInterfaces = {
++    pcieDeviceInterface};
+ 
+ static inline void
+     getPCIeDeviceList(const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+                       const std::string& name)
+ {
+     dbus::utility::getSubTreePaths(
+-        pciePath, 1, {},
++        pcieInventoryRoot, 0, pcieDeviceInterfaces,
+         [asyncResp, name](const boost::system::error_code& ec,
+                           const dbus::utility::MapperGetSubTreePathsResponse&
+                               pcieDevicePaths) {
+-        if (ec)
++        if (ec &&
++            ec.value() != boost::system::linux_error::bad_request_descriptor)
+         {
+-            BMCWEB_LOG_DEBUG << "no PCIe device paths found ec: "
+-                             << ec.message();
+-            // Not an error, system just doesn't have PCIe info
++            BMCWEB_LOG_ERROR << "PCIe inventory lookup failed: " << ec;
++            messages::internalError(asyncResp->res);
+             return;
+         }
+         nlohmann::json& pcieDeviceList = asyncResp->res.jsonValue[name];
+         pcieDeviceList = nlohmann::json::array();
+         for (const std::string& pcieDevicePath : pcieDevicePaths)
+         {
+-            size_t devStart = pcieDevicePath.rfind('/');
+-            if (devStart == std::string::npos)
+-            {
+-                continue;
+-            }
+-
+-            std::string devName = pcieDevicePath.substr(devStart + 1);
++            sdbusplus::message::object_path path(pcieDevicePath);
++            std::string devName = path.filename();
+             if (devName.empty())
+             {
+                 continue;
+@@ -103,8 +109,6 @@ inline void requestRoutesSystemPCIeDeviceCollection(App& app)
+             "/redfish/v1/Systems/system/PCIeDevices";
+         asyncResp->res.jsonValue["Name"] = "PCIe Device Collection";
+         asyncResp->res.jsonValue["Description"] = "Collection of PCIe Devices";
+-        asyncResp->res.jsonValue["Members"] = nlohmann::json::array();
+-        asyncResp->res.jsonValue["Members@odata.count"] = 0;
+         getPCIeDeviceList(asyncResp, "Members");
+         });
+ }
+@@ -144,10 +148,84 @@ inline std::optional<pcie_device::PCIeTypes>
+         return pcie_device::PCIeTypes::Invalid;
+     }
+ 
+-    // The value is not unknown or Gen1-5, need return an internal error.
++    // This Redfish schema only represents Gen1 through Gen5.
+     return std::nullopt;
+ }
+ 
++inline void getPCIeDeviceProperties(
++    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
++    const std::string& device,
++    std::function<void(const dbus::utility::DBusPropertiesMap&)> callback,
++    bool readName = false)
++{
++    dbus::utility::getSubTree(
++        pcieInventoryRoot, 0, pcieDeviceInterfaces,
++        [asyncResp, device, callback = std::move(callback), readName](
++            const boost::system::error_code& ec,
++            const dbus::utility::MapperGetSubTreeResponse& subtree) mutable {
++        if (ec &&
++            ec.value() != boost::system::linux_error::bad_request_descriptor)
++        {
++            BMCWEB_LOG_ERROR << "PCIe inventory lookup failed: " << ec;
++            messages::internalError(asyncResp->res);
++            return;
++        }
++
++        for (const auto& [objectPath, services] : subtree)
++        {
++            sdbusplus::message::object_path path(objectPath);
++            if (path.filename() != device)
++            {
++                continue;
++            }
++            for (const auto& [service, interfaces] : services)
++            {
++                if (std::find(interfaces.begin(), interfaces.end(),
++                              pcieDeviceInterface) == interfaces.end())
++                {
++                    continue;
++                }
++                if (readName)
++                {
++                    asyncResp->res.jsonValue["Name"] = device;
++                    sdbusplus::asio::getProperty<std::string>(
++                        *crow::connections::systemBus, service, objectPath,
++                        "xyz.openbmc_project.Inventory.Item", "PrettyName",
++                        [asyncResp](const boost::system::error_code& nameEc,
++                                    const std::string& name) {
++                        if (!nameEc && !name.empty())
++                        {
++                            asyncResp->res.jsonValue["Name"] = name;
++                        }
++                        });
++                }
++                sdbusplus::asio::getAllProperties(
++                    *crow::connections::systemBus, service, objectPath,
++                    pcieDeviceInterface,
++                    [asyncResp, device, callback = std::move(callback)](
++                        const boost::system::error_code& propEc,
++                        const dbus::utility::DBusPropertiesMap& properties) {
++                    if (propEc.value() ==
++                        boost::system::linux_error::bad_request_descriptor)
++                    {
++                        messages::resourceNotFound(asyncResp->res, "PCIeDevice",
++                                                   device);
++                        return;
++                    }
++                    if (propEc)
++                    {
++                        messages::internalError(asyncResp->res);
++                        return;
++                    }
++                    callback(properties);
++                    });
++                return;
++            }
++        }
++        messages::resourceNotFound(asyncResp->res, "PCIeDevice", device);
++        });
++}
++
+ inline void requestRoutesSystemPCIeDevice(App& app)
+ {
+     BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/PCIeDevices/<str>/")
+@@ -167,28 +245,10 @@ inline void requestRoutesSystemPCIeDevice(App& app)
+             return;
+         }
+ 
+-        auto getPCIeDeviceCallback =
+-            [asyncResp, device](
+-                const boost::system::error_code ec,
+-                const dbus::utility::DBusPropertiesMap& pcieDevProperties) {
+-            if (ec)
+-            {
+-                BMCWEB_LOG_DEBUG
+-                    << "failed to get PCIe Device properties ec: " << ec.value()
+-                    << ": " << ec.message();
+-                if (ec.value() ==
+-                    boost::system::linux_error::bad_request_descriptor)
+-                {
+-                    messages::resourceNotFound(asyncResp->res, "PCIeDevice",
+-                                               device);
+-                }
+-                else
+-                {
+-                    messages::internalError(asyncResp->res);
+-                }
+-                return;
+-            }
+-
++        getPCIeDeviceProperties(
++            asyncResp, device,
++            [asyncResp, device](const dbus::utility::DBusPropertiesMap&
++                                    pcieDevProperties) {
+             const std::string* manufacturer = nullptr;
+             const std::string* deviceType = nullptr;
+             const std::string* generationInUse = nullptr;
+@@ -217,24 +277,20 @@ inline void requestRoutesSystemPCIeDevice(App& app)
+             {
+                 std::optional<pcie_device::PCIeTypes> redfishGenerationInUse =
+                     redfishPcieGenerationFromDbus(*generationInUse);
+-                if (!redfishGenerationInUse)
+-                {
+-                    messages::internalError(asyncResp->res);
+-                    return;
+-                }
+-                if (*redfishGenerationInUse != pcie_device::PCIeTypes::Invalid)
++                if (redfishGenerationInUse &&
++                    *redfishGenerationInUse != pcie_device::PCIeTypes::Invalid)
+                 {
+                     asyncResp->res.jsonValue["PCIeInterface"]["PCIeType"] =
+                         *redfishGenerationInUse;
+                 }
+             }
+ 
+-            if (manufacturer != nullptr)
++            if (manufacturer != nullptr && !manufacturer->empty())
+             {
+                 asyncResp->res.jsonValue["Manufacturer"] = *manufacturer;
+             }
+ 
+-            if (deviceType != nullptr)
++            if (deviceType != nullptr && !deviceType->empty())
+             {
+                 asyncResp->res.jsonValue["DeviceType"] = *deviceType;
+             }
+@@ -243,21 +299,29 @@ inline void requestRoutesSystemPCIeDevice(App& app)
+                 "#PCIeDevice.v1_4_0.PCIeDevice";
+             asyncResp->res.jsonValue["@odata.id"] =
+                 "/redfish/v1/Systems/system/PCIeDevices/" + device;
+-            asyncResp->res.jsonValue["Name"] = "PCIe Device";
+             asyncResp->res.jsonValue["Id"] = device;
+ 
+             asyncResp->res.jsonValue["PCIeFunctions"]["@odata.id"] =
+                 "/redfish/v1/Systems/system/PCIeDevices/" + device +
+                 "/PCIeFunctions";
+-        };
+-        std::string escapedPath = std::string(pciePath) + "/" + device;
+-        dbus::utility::escapePathForDbus(escapedPath);
+-        sdbusplus::asio::getAllProperties(
+-            *crow::connections::systemBus, pcieService, escapedPath,
+-            pcieDeviceInterface, std::move(getPCIeDeviceCallback));
++            },
++            true);
+         });
+ }
+ 
++inline const std::string* getPCIeFunctionProperty(
++    const dbus::utility::DBusPropertiesMap& properties, const std::string& key)
++{
++    for (const auto& [name, value] : properties)
++    {
++        if (name == key)
++        {
++            return std::get_if<std::string>(&value);
++        }
++    }
++    return nullptr;
++}
++
+ inline void requestRoutesSystemPCIeFunctionCollection(App& app)
+ {
+     /**
+@@ -284,28 +348,10 @@ inline void requestRoutesSystemPCIeFunctionCollection(App& app)
+         asyncResp->res.jsonValue["Description"] =
+             "Collection of PCIe Functions for PCIe Device " + device;
+ 
+-        auto getPCIeDeviceCallback =
+-            [asyncResp, device](
+-                const boost::system::error_code ec,
+-                const dbus::utility::DBusPropertiesMap& pcieDevProperties) {
+-            if (ec)
+-            {
+-                BMCWEB_LOG_DEBUG
+-                    << "failed to get PCIe Device properties ec: " << ec.value()
+-                    << ": " << ec.message();
+-                if (ec.value() ==
+-                    boost::system::linux_error::bad_request_descriptor)
+-                {
+-                    messages::resourceNotFound(asyncResp->res, "PCIeDevice",
+-                                               device);
+-                }
+-                else
+-                {
+-                    messages::internalError(asyncResp->res);
+-                }
+-                return;
+-            }
+-
++        getPCIeDeviceProperties(
++            asyncResp, device,
++            [asyncResp, device](const dbus::utility::DBusPropertiesMap&
++                                    pcieDevProperties) {
+             nlohmann::json& pcieFunctionList =
+                 asyncResp->res.jsonValue["Members"];
+             pcieFunctionList = nlohmann::json::array();
+@@ -317,14 +363,8 @@ inline void requestRoutesSystemPCIeFunctionCollection(App& app)
+                 // device ID
+                 std::string devIDProperty =
+                     "Function" + std::to_string(functionNum) + "DeviceId";
+-                const std::string* property = nullptr;
+-                for (const auto& propEntry : pcieDevProperties)
+-                {
+-                    if (propEntry.first == devIDProperty)
+-                    {
+-                        property = std::get_if<std::string>(&propEntry.second);
+-                    }
+-                }
++                const std::string* property =
++                    getPCIeFunctionProperty(pcieDevProperties, devIDProperty);
+                 if (property == nullptr || property->empty())
+                 {
+                     continue;
+@@ -337,12 +377,7 @@ inline void requestRoutesSystemPCIeFunctionCollection(App& app)
+             }
+             asyncResp->res.jsonValue["Members@odata.count"] =
+                 pcieFunctionList.size();
+-        };
+-        std::string escapedPath = std::string(pciePath) + "/" + device;
+-        dbus::utility::escapePathForDbus(escapedPath);
+-        sdbusplus::asio::getAllProperties(
+-            *crow::connections::systemBus, pcieService, escapedPath,
+-            pcieDeviceInterface, std::move(getPCIeDeviceCallback));
++            });
+         });
+ }
+ 
+@@ -360,42 +395,18 @@ inline void requestRoutesSystemPCIeFunction(App& app)
+         {
+             return;
+         }
+-        auto getPCIeDeviceCallback =
++        if (function.size() != 1 || function[0] < '0' || function[0] > '7')
++        {
++            messages::resourceNotFound(asyncResp->res, "PCIeFunction", function);
++            return;
++        }
++        getPCIeDeviceProperties(
++            asyncResp, device,
+             [asyncResp, device, function](
+-                const boost::system::error_code ec,
+                 const dbus::utility::DBusPropertiesMap& pcieDevProperties) {
+-            if (ec)
+-            {
+-                BMCWEB_LOG_DEBUG
+-                    << "failed to get PCIe Device properties ec: " << ec.value()
+-                    << ": " << ec.message();
+-                if (ec.value() ==
+-                    boost::system::linux_error::bad_request_descriptor)
+-                {
+-                    messages::resourceNotFound(asyncResp->res, "PCIeDevice",
+-                                               device);
+-                }
+-                else
+-                {
+-                    messages::internalError(asyncResp->res);
+-                }
+-                return;
+-            }
+-
+-            // Check if this function exists by looking for a device
+-            // ID
+-            std::string functionName = "Function" + function;
+-            std::string devIDProperty = functionName + "DeviceId";
+-
+-            const std::string* devIdProperty = nullptr;
+-            for (const auto& property : pcieDevProperties)
+-            {
+-                if (property.first == devIDProperty)
+-                {
+-                    devIdProperty = std::get_if<std::string>(&property.second);
+-                    continue;
+-                }
+-            }
++            const std::string functionName = "Function" + function;
++            const std::string* devIdProperty = getPCIeFunctionProperty(
++                pcieDevProperties, functionName + "DeviceId");
+             if (devIdProperty == nullptr || devIdProperty->empty())
+             {
+                 messages::resourceNotFound(asyncResp->res, "PCIeFunction",
+@@ -410,54 +421,24 @@ inline void requestRoutesSystemPCIeFunction(App& app)
+                 "/PCIeFunctions/" + function;
+             asyncResp->res.jsonValue["Name"] = "PCIe Function";
+             asyncResp->res.jsonValue["Id"] = function;
+-            asyncResp->res.jsonValue["FunctionId"] = std::stoi(function);
++            asyncResp->res.jsonValue["FunctionId"] = function[0] - '0';
++            asyncResp->res.jsonValue["DeviceId"] = *devIdProperty;
+             asyncResp->res.jsonValue["Links"]["PCIeDevice"]["@odata.id"] =
+                 "/redfish/v1/Systems/system/PCIeDevices/" + device;
+ 
+-            for (const auto& property : pcieDevProperties)
++            constexpr std::array<const char*, 7> fields = {
++                "VendorId", "FunctionType", "DeviceClass", "ClassCode",
++                "RevisionId", "SubsystemId", "SubsystemVendorId"};
++            for (const char* field : fields)
+             {
+-                const std::string* strProperty =
+-                    std::get_if<std::string>(&property.second);
+-                if (property.first == functionName + "DeviceId")
+-                {
+-                    asyncResp->res.jsonValue["DeviceId"] = *strProperty;
+-                }
+-                if (property.first == functionName + "VendorId")
+-                {
+-                    asyncResp->res.jsonValue["VendorId"] = *strProperty;
+-                }
+-                if (property.first == functionName + "FunctionType")
+-                {
+-                    asyncResp->res.jsonValue["FunctionType"] = *strProperty;
+-                }
+-                if (property.first == functionName + "DeviceClass")
+-                {
+-                    asyncResp->res.jsonValue["DeviceClass"] = *strProperty;
+-                }
+-                if (property.first == functionName + "ClassCode")
+-                {
+-                    asyncResp->res.jsonValue["ClassCode"] = *strProperty;
+-                }
+-                if (property.first == functionName + "RevisionId")
+-                {
+-                    asyncResp->res.jsonValue["RevisionId"] = *strProperty;
+-                }
+-                if (property.first == functionName + "SubsystemId")
+-                {
+-                    asyncResp->res.jsonValue["SubsystemId"] = *strProperty;
+-                }
+-                if (property.first == functionName + "SubsystemVendorId")
++                const std::string* value = getPCIeFunctionProperty(
++                    pcieDevProperties, functionName + field);
++                if (value != nullptr && !value->empty())
+                 {
+-                    asyncResp->res.jsonValue["SubsystemVendorId"] =
+-                        *strProperty;
++                    asyncResp->res.jsonValue[field] = *value;
+                 }
+             }
+-        };
+-        std::string escapedPath = std::string(pciePath) + "/" + device;
+-        dbus::utility::escapePathForDbus(escapedPath);
+-        sdbusplus::asio::getAllProperties(
+-            *crow::connections::systemBus, pcieService, escapedPath,
+-            pcieDeviceInterface, std::move(getPCIeDeviceCallback));
++            });
+         });
+ }

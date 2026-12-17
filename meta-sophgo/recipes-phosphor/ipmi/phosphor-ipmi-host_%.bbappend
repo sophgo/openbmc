@@ -9,3 +9,4 @@ EXTRA_OEMESON:append= " \
     "
 
 SRC_URI:append = " file://0001-chassis-add-0x3052-and-0x3053-cmd.patch"
+SRC_URI:append = " file://0002-add-pcie-topology-oem-cmd.patch"
